@@ -25,7 +25,12 @@ is needed, if stated. Take the year from as_of. Ignore notes that are provisiona
 fixed booking packages. excludes lists options that overlap.
 sec_num is the count of secondary events (for example projected uninstalls) and sec_den is the base they are counted from (for example installs): "20 installs with 3
 expected uninstalls" is sec_num 3, sec_den 20. Use null for fixed_options unless every spend, outcome and secondary count is stated for real ad IDs in the request.
-per_market_limit_pct is only for a separately stated limit that applies to each market on its own, never the overall limit. If no test price or sample terms exist, test is null."""
+per_market_limit_pct is only for a separately stated limit that applies to each market on its own, never the overall limit. If no test price or sample terms exist, test is null.
+A stated minimum or agreed media amount for each arm ("at least $27 of media per arm") is media_per_arm_usd; a one-time fee is setup_fee_usd.
+Cite every number. Each test object also has "quotes": {field: exact words}, one entry for every non-null numeric field (setup_fee_usd 0 needs none).
+Each buy has "quote" with the words that state its ad, spend, outcomes and secondary counts. A case with per_market_limit_pct has "per_market_limit_quote".
+A quote is copied character for character from the request or notes and contains the number with its unit (the $ sign, "days", "%").
+When the words are in different sentences, give a list of exact snippets instead of one string."""
 
 CONSTRAINTS = """Read marketing requests and list every HARD rule that limits today's booking. Copy, never calculate.
 Every item needs "quote": the exact words from the request that state it, copied character for character.
@@ -69,6 +74,72 @@ def rnd(x):
     return None if x is None else round(x + 0.0, 2)
 
 
+def secondary_metric_output(candidate, packet):
+    """Serialize measured secondary evidence without presenting bounds as a measurement."""
+    metric = {"name": packet["secondary_metric"], "value": rnd(candidate["secondary_rate"]), "unit": "percent",
+              "status": candidate["secondary_status"], "operator": packet["operator"], "limit": packet["limit"],
+              "meets_limit": candidate["meets_limit"]}
+    bounds = candidate.get("secondary_bounds")
+    bounds_shape_ok = (isinstance(bounds, (list, tuple)) and len(bounds) == 2
+                       and all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in bounds))
+    if bounds is not None and candidate["secondary_rate"] is None and candidate["secondary_status"] == "pending":
+        metric["meets_limit"] = None
+    if (bounds_shape_ok and candidate["secondary_rate"] is None and candidate["secondary_status"] == "pending"):
+        best, worst = float(bounds[0]), float(bounds[1])
+        if 0 <= best <= worst <= 100:
+            metric["bounds_pct"] = {"best_case": rnd(best), "worst_case": rnd(worst)}
+            if packet["operator"] == "<=":
+                metric["meets_limit"] = worst <= packet["limit"] + 1e-9
+            elif packet["operator"] == ">=":
+                metric["meets_limit"] = best >= packet["limit"] - 1e-9
+    return metric
+
+
+def index_writer_response(states, reply):
+    """Index plans and classify their structure and requested advice coverage."""
+    expected = {s["packet"]["case_id"]: s for s in states}
+    statuses = {cid: "partial" for cid in expected}
+    if not isinstance(reply, dict) or not isinstance(reply.get("plans"), list):
+        return {}, {cid: "invalid" for cid in expected}, {"unexpected_case_ids": [], "invalid_entry_count": 0}
+
+    grouped = {}
+    unexpected, invalid_entries = set(), 0
+    for item in reply["plans"]:
+        if isinstance(item, dict) and isinstance(item.get("case_id"), str):
+            grouped.setdefault(item["case_id"], []).append(item)
+            if item["case_id"] not in expected:
+                unexpected.add(item["case_id"])
+        else:
+            invalid_entries += 1
+    plans = {}
+    for cid, state in expected.items():
+        items = grouped.get(cid, [])
+        if not items:
+            statuses[cid] = "partial"
+            continue
+        if len(items) != 1:
+            statuses[cid] = "invalid"
+            continue
+        plan = items[0]
+        if (not isinstance(plan.get("rationale"), str) or not plan["rationale"].strip()
+                or not isinstance(plan.get("creative_recommendations"), list)
+                or not isinstance(plan.get("proposed_tests"), list)):
+            statuses[cid] = "invalid"
+            continue
+        asks = state.get("asks", {})
+        wanted = state.get("expected_deliverables", {})
+        creative_requested = wanted.get("creative_recommendation",
+                                        asks.get("creative_advice") or asks.get("new_creative_brief"))
+        test_requested = wanted.get("test_proposal", asks.get("test_proposal"))
+        if ((creative_requested and not plan["creative_recommendations"])
+                or (test_requested and not plan["proposed_tests"])):
+            statuses[cid] = "partial"
+        else:
+            statuses[cid] = "complete"
+        plans[cid] = plan
+    return plans, statuses, {"unexpected_case_ids": sorted(unexpected), "invalid_entry_count": invalid_entries}
+
+
 class Agent:
     def __init__(self, store, model, studio):
         self.store, self.model, self.studio = store, model, studio
@@ -99,6 +170,11 @@ class Agent:
         by = {c.get("case_id"): c for c in reply["cases"]}
         for s, block in zip(states, blocks):
             t = by.get(s["packet"]["case_id"]) or {}
+            p = s["packet"]
+            raw = "\n".join([p["question"], *sorted({o["limit_note"] for o in p["options"] if o["eligible"] and o["limit_note"]})])
+            t, rejected = cite_check(t, raw)
+            if rejected:
+                s["trace"].append({"step": "interpret_terms", "rejected_spans": rejected})
             source = set(numbers(block)) | {0.0}
             bad = [v for v in _leaves({k: v for k, v in t.items() if k != "case_id"}) if float(v) not in source and not _is_word_number(v, block)]
             if bad:
@@ -381,7 +457,12 @@ class Agent:
         packs = [self.brief(s, f) for s, f in zip(states, facts)]
         content = [json.dumps({"cases": packs, **({"fix_these_problems": feedback} if feedback else {})}, ensure_ascii=False, separators=(",", ":"))]
         reply = self.model.ask(WRITER, content, "write_plans", 1800 * len(states) + 1000)
-        return {x.get("case_id"): x for x in reply["plans"]}, {f["case_id"]: f for f in facts}
+        plans, statuses, diagnostics = index_writer_response(states, reply)
+        for s in states:
+            cid = s["packet"]["case_id"]
+            s["writer_response_status"] = statuses[cid]
+            s["writer_diagnostics"] = diagnostics
+        return plans, {f["case_id"]: f for f in facts}
 
     def analyzed(self, s):
         """Completed tests, written by code from the pooled arm results and the claim licence."""
@@ -405,9 +486,12 @@ class Agent:
         """Keep only model text that passes verification, piece by piece. Dropped pieces are logged."""
         p, safe, dropped = s["packet"], self.fallback_rationale(s), []
         lim = f"{p['limit']:g}"
+        plan = canonical_ids(plan, {o["ad_id"] for o in p.get("options", [])} | set(facts.get("ads") or []))
 
         def bad(**piece):
-            return self.verify_text(s, {"rationale": safe, **piece}, facts)
+            # Check the piece alone: rationale rules (length, labels, funded ad) belong to the rationale,
+            # so a long code-written rationale must not drop a valid recommendation or test.
+            return self.verify_text(s, {"rationale": safe, **piece}, facts, piece_only=True)
 
         why, source = safe, "code"
         if plan and not p_bounded(s):
@@ -421,6 +505,10 @@ class Agent:
             problems = ["incomplete"] if not isinstance(c, dict) or not c.get("element") or not c.get("proposed_change") else bad(creative_recommendations=[c])
             if c and not problems and c.get("ad_variant_id") not in {None, *facts["ads"], *[x["ad_id"] for x in facts.get("reference_extract", [])]}:
                 problems = ["unknown ad"]
+            ad = self.store.ads.get(c.get("ad_variant_id")) if isinstance(c, dict) and c.get("ad_variant_id") else None
+            if not problems and ad and re.search(r"\d\d:\d\d", str(c.get("reference") or "")) \
+                    and not re.search(r"\.(?:mp4|mov|webm)$", ad.get("media_path") or "", re.I):
+                problems = ["cites a timestamp, but this ad has no video"]
             (dropped.append({"piece": "creative", "problems": problems}) if problems else recs.append(c))
         for c in ((plan or {}).get("proposed_tests") or [])[:1]:
             if isinstance(c, dict):
@@ -429,14 +517,33 @@ class Agent:
                     c["decision_rule"] = str(c["decision_rule"]).rstrip(". ") + f", and {p['secondary_metric'].replace('_', ' ')} stays {p['operator']} {lim}%."
                 problems = bad(comparisons=[c])
                 (dropped.append({"piece": "proposed test", "problems": problems}) if problems else tests.append(c))
-        s["trace"].append({"step": "write_and_verify", "rationale_from": source, "dropped": dropped, "model_plan": plan})
+        status = s.get("writer_response_status", "not_requested")
+        if status not in ("request_failed", "invalid", "not_requested"):
+            expected = s.get("expected_deliverables", {})
+            creative_requested = expected.get("creative_recommendation",
+                                              s.get("asks", {}).get("creative_advice") or s.get("asks", {}).get("new_creative_brief"))
+            test_requested = expected.get("test_proposal", s.get("asks", {}).get("test_proposal"))
+            if ((creative_requested and not recs) or (test_requested and not tests)
+                    or any(d.get("piece") in ("creative", "proposed test") for d in dropped)):
+                status = "partial"
+            else:
+                status = "complete"
+        s["trace"].append({"step": "write_and_verify", "response_status": status,
+                           "expected_deliverables": s.get("expected_deliverables", {}),
+                           "unexpected_case_ids": (s.get("writer_diagnostics") or {}).get("unexpected_case_ids", []),
+                           "invalid_entry_count": (s.get("writer_diagnostics") or {}).get("invalid_entry_count", 0),
+                           "rationale_from": source, "dropped": dropped, "model_plan": plan})
         return {"rationale": why, "creative_recommendations": recs, "comparisons": self.analyzed(s) + tests}
 
-    def verify_text(self, s, plan, facts):
-        """Claims must be traceable: known IDs, numbers found in the facts, required sections present."""
+    def verify_text(self, s, plan, facts, piece_only=False):
+        """Claims must be traceable: known IDs, numbers found in the facts, required sections present.
+        piece_only checks a recommendation or test on its own; the rationale in plan is not judged."""
         problems, blob, p = [], json.dumps(facts, ensure_ascii=False), s["packet"]
         if not plan or not plan.get("rationale"):
             return ["missing plan or rationale"]
+        if piece_only:
+            plan = {k: v for k, v in plan.items() if k != "rationale"}
+            plan["rationale"] = ""
         known = set(re.findall(r"\b(?:case|ad|scope|delivery|ad-limit|ab-test|outcome-report|secondary-report|video-segment)_\d+", blob))
         known |= {x["id"] for x in s["packet"]["ledger"]}
         text = json.dumps({k: v for k, v in plan.items() if k != "case_id"}, ensure_ascii=False)
@@ -456,7 +563,7 @@ class Agent:
         labels = set(re.findall(r"\b[a-z]+(?:_[a-z]+){1,}\b", plan["rationale"])) - {p["secondary_metric"], p["success_event"], p["objective"]}
         if labels:
             problems.append(f"rationale uses internal labels {sorted(labels)}; write plain words")
-        if funded and not any(a in plan["rationale"] for a in funded):
+        if funded and not piece_only and not any(a in plan["rationale"] for a in funded):
             problems.append("rationale does not name a funded ad")
         tests = {}  # completed tests are written by code in analyzed()
         done = {c.get("comparison_id"): c for c in plan.get("comparisons") or [] if c.get("status") == "analyzed"}
@@ -494,8 +601,7 @@ class Agent:
             metrics.append({"ad_variant_id": c["ad_id"], "scope": {"scope_id": c["scope_id"]}, "spend_usd": rnd(c["spend"]),
                             "qualifying_outcomes": c["outcomes"],
                             "primary": {"name": name, "value": value, "unit": unit, "status": status},
-                            "secondary": {"name": p["secondary_metric"], "value": rnd(c["secondary_rate"]), "unit": "percent",
-                                          "status": c["secondary_status"], "operator": p["operator"], "limit": p["limit"], "meets_limit": c["meets_limit"]}})
+                            "secondary": secondary_metric_output(c, p)})
             for rid in c["reports"]:
                 n = next(o["outcomes"] for o in p["options"] if o["outcome_report"] == rid)
                 refs.append({"source_id": rid, "detail": f"{c['ad_id']} in {c['region']}: " + (f"{n} qualifying outcomes" if n is not None else "qualifying count pending")})
@@ -534,6 +640,23 @@ class Agent:
                 "evidence_refs_json": j(refs), "rationale": " ".join(plan["rationale"].split())}
 
 
+def canonical_ids(plan, ads):
+    """Plain-word ad names ("Ad 147", "ad 147") become the evidence ID ("ad_147") when that ad is in the case.
+    Without this, the verifier reads 147 as an unsupported number and misses that a funded ad was named."""
+    if not plan:
+        return plan
+
+    def fix(x):
+        if isinstance(x, str):
+            return re.sub(r"\b[Aa]d[ -](\d+)\b", lambda m: f"ad_{m.group(1)}" if f"ad_{m.group(1)}" in ads else m.group(0), x)
+        if isinstance(x, list):
+            return [fix(v) for v in x]
+        if isinstance(x, dict):
+            return {k: fix(v) for k, v in x.items()}
+        return x
+    return fix(plan)
+
+
 def _best_price(options):
     """Prefer a slot that fits money, sample and time; among those, the larger sample."""
     ok = lambda o: o["fits_budget"] and o.get("fits_deadline", True) and o.get("sample_available", True)
@@ -558,6 +681,103 @@ def _leaves(x):
 def _is_word_number(v, text):
     words = {0: "zero", 1: "one", 2: "two", 3: "three", 4: "four", 5: "five", 6: "six", 7: "seven", 8: "eight", 9: "nine", 10: "ten"}
     return re.search(rf"\b{words.get(v, '~')}\b", text, re.I) is not None
+
+
+MONEY = {"media_per_arm_usd", "media_total_usd", "setup_fee_usd", "spend"}
+DAYS = {"review_days"}
+COUNTS = {"min_per_arm", "available_per_arm", "per_arm_per_day", "outcomes", "sec_num", "sec_den"}
+PER_ARM = {"media_per_arm_usd", "min_per_arm", "available_per_arm", "per_arm_per_day"}
+
+
+def _squash(text):
+    return re.sub(r"\s+", " ", str(text)).strip()
+
+
+def _snippets(quote):
+    return [quote] if isinstance(quote, str) else quote if isinstance(quote, list) and all(isinstance(q, str) for q in quote) else None
+
+
+def cited(value, kind, quote, source):
+    """Provenance of one extracted number: the quote is exact source text, and it states this number with the unit the field needs.
+    Returns None when it holds, else the reason it does not."""
+    parts = _snippets(quote)
+    if not parts or not all(q.strip() for q in parts):
+        return "no quote"
+    src = _squash(source)
+    if any(_squash(q) not in src for q in parts):
+        return "quote is not in the source"
+    text = " | ".join(_squash(q) for q in parts)
+    word = {0: "zero", 1: "one", 2: "two", 3: "three", 4: "four", 5: "five", 6: "six", 7: "seven", 8: "eight", 9: "nine", 10: "ten",
+            11: "eleven", 12: "twelve", 20: "twenty", 30: "thirty"}
+    hits = [(m.start(), m.end()) for m in re.finditer(r"(?<![\w.])\d[\d,]*(?:\.\d+)?", text)
+            if float(m.group().replace(",", "")) == float(value)]
+    if float(value) in word:
+        hits += [(m.start(), m.end()) for m in re.finditer(rf"\b{word[float(value)]}\b", text, re.I)]
+    if not hits:
+        return "number is not in the quote"
+    for a, b in hits:
+        before, after = text[max(0, a - 5):a].lower(), text[b:b + 24].lower()
+        money = re.search(r"(?:\$|usd)\s?$", before) is not None or re.match(r"\s?(?:usd|dollars)\b", after) is not None
+        days = re.match(r"(?:[\s-]+(?:more|full|calendar|business|working|additional|extra))?[\s-]?days?\b", after) is not None
+        pct = re.match(r"\s?(?:%|percent)", after) is not None
+        if (kind == "money" and money) or (kind == "days" and days) or (kind == "pct" and pct) or \
+                (kind == "count" and not (money or pct or days)):
+            return None
+    return f"number is not stated as {kind}"
+
+
+def cite_check(terms, source):
+    """Keep only extracted objects whose every number is cited with the right unit. A failed object is held, never guessed.
+    Quotes are removed from what is kept, so later steps see the same terms as before."""
+    rejected, t = [], dict(terms or {})
+
+    def check(obj, fields, where, quotes=None):
+        bad = []
+        for k in fields:
+            v = obj.get(k)
+            if not isinstance(v, (int, float)) or isinstance(v, bool) or (k == "setup_fee_usd" and v == 0):
+                continue
+            kind = "money" if k in MONEY else "days" if k in DAYS else "count"
+            own = obj.get("quotes") if isinstance(obj.get("quotes"), dict) else {}
+            q = quotes if quotes is not None else own.get(k)
+            why = cited(v, kind, q, source)
+            if not why and k in PER_ARM and not re.search(r"\b(?:arm|arms|each|per)\b", " ".join(_snippets(q)), re.I):
+                why = "quote does not say the number is per arm"
+            if why:
+                bad.append({"where": where, "field": k, "value": v, "reason": why})
+        return bad
+
+    test_fields = ("media_per_arm_usd", "media_total_usd", "setup_fee_usd", "min_per_arm", "available_per_arm", "per_arm_per_day", "review_days")
+    if isinstance(t.get("test"), dict):
+        bad = check(t["test"], test_fields, "test")
+        rejected += bad
+        t["test"] = None if bad else {k: v for k, v in t["test"].items() if k != "quotes"}
+    others = []
+    for i, x in enumerate(t.get("other_test_options") or []):
+        bad = check(x, test_fields, f"other_test_options[{i}]") if isinstance(x, dict) else [{"where": f"other_test_options[{i}]", "reason": "not an object"}]
+        rejected += bad
+        if not bad:
+            others.append({k: v for k, v in x.items() if k != "quotes"})
+    if "other_test_options" in t:
+        t["other_test_options"] = others
+    if t.get("fixed_options"):
+        bad = []
+        for o in t["fixed_options"]:
+            for b in (o.get("buys") or []) if isinstance(o, dict) else []:
+                q = b.get("quote") if isinstance(b, dict) else None
+                bad += check(b, ("spend", "outcomes", "sec_num", "sec_den"), f"{o.get('name')}/{b.get('ad_id')}", quotes=q)
+                parts = _snippets(q) or []
+                if b.get("ad_id") and not any(b["ad_id"] in x for x in parts):
+                    bad.append({"where": f"{o.get('name')}/{b.get('ad_id')}", "field": "ad_id", "reason": "quote does not name this ad"})
+        rejected += bad
+        t["fixed_options"] = None if bad else [dict(o, buys=[{k: v for k, v in b.items() if k != "quote"} for b in o["buys"]]) for o in t["fixed_options"]]
+    if t.get("per_market_limit_pct") is not None:
+        why = cited(t["per_market_limit_pct"], "pct", t.get("per_market_limit_quote"), source)
+        if why:
+            rejected.append({"where": "per_market_limit_pct", "value": t["per_market_limit_pct"], "reason": why})
+            t["per_market_limit_pct"] = None
+    t.pop("per_market_limit_quote", None)
+    return t, rejected
 
 
 def valid_packages(options, ads):

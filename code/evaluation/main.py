@@ -89,6 +89,56 @@ def nums(text):
     return [float(x.replace(",", "")) for x in re.findall(r"(?<![\w.])\d[\d,]*(?:\.\d+)?", text) if x.strip(",")]
 
 
+def bounded_audit_bounds(req):
+    """Independently reconstruct explicit fixed-cohort bounds stated in a request."""
+    q = req["question"]
+    cohort = re.search(r"fixed (\d+)-[\w-]+ cohort: (\d+) have been adjudicated and (\w+) are unresolved", q, re.I)
+    audit = re.search(r"records (\d+) [\w-]+ among the (\d+) adjudicated", q, re.I)
+    if not cohort or not audit:
+        return None
+    word_counts = {"zero": 0, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+                   "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10}
+    unresolved_text = cohort.group(3).lower()
+    unresolved = int(unresolved_text) if unresolved_text.isdigit() else word_counts.get(unresolved_text)
+    total, adjudicated = int(cohort.group(1)), int(cohort.group(2))
+    recorded, audit_adjudicated = int(audit.group(1)), int(audit.group(2))
+    if (total <= 0 or unresolved is None or adjudicated < 0 or recorded < 0 or recorded > adjudicated
+            or adjudicated + unresolved != total or audit_adjudicated != adjudicated):
+        return None
+    if not re.search(r"each unresolved [\w-]+ can add at most one [\w-]+", q, re.I):
+        return None
+    if not re.search(rf"denominator stays {total}(?:\D|$)", q, re.I):
+        return None
+    return {"best_case": 100.0 * recorded / total,
+            "worst_case": 100.0 * (recorded + unresolved) / total}
+
+
+def valid_reported_bounds(value):
+    """Check shape and range before doing numeric comparisons; malformed JSON is a verdict, not a crash."""
+    if not isinstance(value, dict) or set(value) != {"best_case", "worst_case"}:
+        return None
+    best, worst = value["best_case"], value["worst_case"]
+    if (isinstance(best, bool) or isinstance(worst, bool)
+            or not isinstance(best, (int, float)) or not isinstance(worst, (int, float))):
+        return None
+    if not (0 <= best <= worst <= 100):
+        return None
+    return float(best), float(worst)
+
+
+def conservative_bound_meets(bounds, operator, limit):
+    """Return the decision established by the conservative edge, or None if bounds are invalid."""
+    checked = valid_reported_bounds(bounds)
+    if checked is None:
+        return None
+    best, worst = checked
+    if operator == "<=":
+        return worst <= limit + 1e-9
+    if operator == ">=":
+        return best >= limit - 1e-9
+    return None
+
+
 def unit_value(req, raw, scope, ad):
     """Dollar value of one outcome: signed finance note, then signed terms in the request, then the request column. Less any incentive."""
     value = float(req["outcome_value_usd"]) if req.get("outcome_value_usd") else None
@@ -154,6 +204,7 @@ def judge(req, row, raw, trace):
 
     # 2. Numbers, recomputed from raw rows
     wrong = 0
+    bounded_decisions = {}
     for m in M:
         sc, ad = m["scope"]["scope_id"], m["ad_variant_id"]
         p = raw.pooled(sc, ad, req)
@@ -165,11 +216,30 @@ def judge(req, row, raw, trace):
         else:
             value = unit_value(req, raw, sc, ad)
             want = None if p["n"] is None or value is None else p["n"] * value - p["spend"]
-        for got, exp in ((prim["value"], want), (sec["value"], p["rate"])):
+        for got, exp in ((prim["value"], want),):
             if (got is None) != (exp is None) or (got is not None and abs(got - exp) > 0.011):
                 wrong += 1
-        if sec["meets_limit"] is not p["meets"]:
-            wrong += 1
+        bounds = sec.get("bounds_pct")
+        if bounds is not None:
+            expected_bounds = bounded_audit_bounds(req)
+            checked_bounds = valid_reported_bounds(bounds)
+            if (expected_bounds is None or p["rate"] is not None or sec.get("value") is not None or sec.get("status") != "pending"
+                    or checked_bounds is None
+                    or abs(checked_bounds[0] - expected_bounds["best_case"]) > 0.011
+                    or abs(checked_bounds[1] - expected_bounds["worst_case"]) > 0.011):
+                wrong += 1
+            else:
+                expected_meets = conservative_bound_meets(bounds, req["secondary_operator"],
+                                                          float(req["secondary_limit_pct"]))
+                if sec.get("meets_limit") is not expected_meets:
+                    wrong += 1
+                else:
+                    bounded_decisions[(ad, sc)] = expected_meets
+        else:
+            if (sec["value"] is None) != (p["rate"] is None) or (sec["value"] is not None and abs(sec["value"] - p["rate"]) > 0.011):
+                wrong += 1
+            if sec["meets_limit"] is not p["meets"]:
+                wrong += 1
     if wrong:
         fail.append(f"{wrong} metric values differ from the raw tables")
     steps.append(f"{len(M)} metric rows recomputed")
@@ -197,7 +267,7 @@ def judge(req, row, raw, trace):
             fail.append(f"{ad} would exceed {lim['remaining_capacity']} remaining units")
         if not p["n"]:
             fail.append(f"{ad} is funded without a confirmed qualifying outcome")
-        if p["meets"] is not True and not (p["meets"] is None and "worst" in row["rationale"].lower()):
+        if p["meets"] is not True and bounded_decisions.get((ad, sc)) is not True:
             fail.append(f"{ad} is funded but its secondary result is {'not settled' if p['meets'] is None else 'over the limit'}")
     if abs(total + float(row["unallocated_budget_usd"]) - budget) > 0.005:
         fail.append(f"allocations plus unallocated do not equal ${budget:g}")
@@ -291,6 +361,20 @@ def judge(req, row, raw, trace):
     if trace:
         if any(t.get("step") == "check_creative_requirement" and not t.get("verdicts") for t in trace):
             review.append("the creative rule was not checked, so the ads were held")
+        writer = next((t for t in trace if t.get("step") == "write_and_verify"), None)
+        if writer:
+            status = writer.get("response_status")
+            if status not in ("complete", "not_requested"):
+                review.append(f"writer response is {status or 'unrecorded'}; requested deliverables may be incomplete")
+            expected = writer.get("expected_deliverables") or {}
+            if expected.get("creative_recommendation") and not C:
+                review.append("requested creative recommendation is missing from the assembled output")
+            if expected.get("test_proposal") and not any(c.get("status") == "proposed" for c in X):
+                review.append("requested test proposal is missing from the assembled output")
+            if writer.get("unexpected_case_ids") or writer.get("invalid_entry_count"):
+                review.append("writer response included unexpected case IDs or malformed entries")
+            if any(d.get("piece") in ("creative", "proposed test") for d in writer.get("dropped", [])):
+                review.append("requested creative or test advice was dropped during validation")
     else:
         review.append("no agent trace for this case")
     return ("FAIL" if fail else "REVIEW" if review else "PASS"), list(dict.fromkeys(fail + review)), steps

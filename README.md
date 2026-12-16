@@ -1,0 +1,85 @@
+# Decision-Time Evidence: a campaign budget agent
+
+An agent that decides which ads a marketing agency should fund, where, and how much, using only the evidence that was valid when the decision was made. Built for **HackerRank Orchestrate, December 2026: "Are the Campaigns Working?"**
+
+## The problem
+
+500 client requests across 30 campaigns. Each gives a budget, a result to improve (cheapest fulfilled orders, most confirmed outcomes, or highest net value) and a limit on a second metric to protect, such as returns at or below 8%. The agent must pick ads and markets, split the budget, recommend creative edits or A/B tests when asked, leave money unspent when the evidence does not support spending it, and say what would change the plan. The evidence sits in SQLite tables (ads, deliveries, outcome reports, secondary reports, ad limits, A/B tests, video segments), campaign briefs, and image and video files.
+
+The data is full of traps where the obvious number is wrong: revised and superseded reports, unsigned dashboard counts, records published after the decision date, caps announced early but effective later, pending results, contaminated experiments, and placements that only accept a specific product in the creative. The simple rule, "take the latest number and fund the cheapest ad that passes the limit", breaks a stated hard constraint in 19 scored cases and reaches a different allocation in 34.
+
+## The idea
+
+A record is not simply valid or invalid. **It is valid for a claim, on a date.** A report published after the cutoff did not exist yet. A cap effective tomorrow does not limit today. A signed report outranks a newer unsigned count. A completed A/B test can justify funding an ad without proving which edit caused the lift, so funding an ad and crediting its edit are separate decisions.
+
+## How it works
+
+| Step | File | Model? |
+| --- | --- | --- |
+| Rebuild what was true at the decision date: published, effective, signed, superseded, pending. Every record gets a disposition and a reason. | `evidence.py` | no |
+| Parse hard rules in the request (minimum outcomes, shared caps, single blocks, contribution terms, bounded audits); split the budget under every cap and check the plan | `allocate.py` | no |
+| Check the creative viewers actually saw (only the served clip window) against a creative rule | `creative.py` | Sonnet, vision |
+| Read unusual test prices and booking packages; every number must be cited from the source | `agent.py` | Sonnet |
+| State what each completed test may claim, and what would flip the plan | `claims.py` | no |
+| Investigate ambiguous cases with tools; write creative advice and test proposals | `agent.py` | Haiku |
+| Verify every ID and number in model text; drop what fails, piece by piece | `agent.py` | no |
+
+**Code owns facts, maths and money. The model owns judgement, and never sets an amount.**
+
+The model runs through the official Claude Code CLI on a subscription, with paid extra usage turned off: **$0 billed**. Replies are cached by content hash, so `LLM_REPLAY=1` reproduces `output.csv` byte for byte.
+
+## An evaluator that does not trust the agent
+
+`code/evaluation/main.py` imports nothing from the agent. It selects evidence again with its own SQL, recomputes every metric, and checks citations, dates, eligibility, caps, budget, the secondary limit, comparisons and creative references. To show it is not a rubber stamp, `tests/test_evaluator.py` corrupts the official worked answers (overspends, wrong metrics, foreign citations, ineligible placements, broken JSON) and confirms each one is rejected.
+
+## Results
+
+| | Submitted | After the interview |
+| --- | ---: | ---: |
+| Evaluator PASS / REVIEW / FAIL (500 cases) | 485 / 14 / 1 | 487 / 13 / 0 |
+| Allocations changed by the fixes | | 0 of 500 |
+| Model-written rationales | 10 | 187 |
+| Proposed tests / with a cost | 81 / 0 | 191 / 12 |
+| Creative recommendations | 59 | 101 |
+| Billed | $0 | $0 |
+
+On the 37 official sample cases, allocations matched 37 of 37 and all 270 metric rows matched.
+
+## What the interview found, and the fix
+
+The interviewer walked one thread to its end: after the model extracts a number, every check tested what the number led to (is the field filled, does the plan fit the budget) and none tested where it came from. A price and a duration swapped between fields would both "appear in the text" and could still produce a feasible plan.
+
+The fix is **span citation**. The model returns, for every number, the exact words it came from. Code checks that the words are in the source, the number is inside them, and it carries the right unit (`$`, days, `%`, or a plain count). A package buy must name its own ad in its quote. When terms span two sentences, the quote can be several snippets. Anything uncited or misattached is held, never guessed. The regression test is the interview's own example.
+
+Fixing that exposed more silent failures, now fixed:
+
+- A valid model test was dropped because the *code-written* rationale was over the word limit. Pieces are now verified on their own.
+- The model wrote "Ad 147" in plain words, as asked, and the verifier read 147 as an unsupported number. This had wrongly rejected most model rationales.
+- Writer batches that failed fell back to template text without any record. Every case now records a writer status, unreadable batches are retried in halves, quota stops are never retried, and a missing requested test or creative note is asked for once more.
+- The evaluator could not read bounded audits ("2 of 100 still unresolved"); it now checks the worst case against the limit.
+
+The commit history shows the submitted version (tag `submitted`) and the fixes separately.
+
+## Known limits
+
+- Rules in request text are found by wording patterns; unfamiliar wording gets a second reading only when it contains a rule-like cue.
+- Creative verdicts have not been compared with human labels, and a confident wrong verdict is not escalated.
+- Model text is checked for IDs, numbers and shape, not for whether a causal claim is licensed; completed-test findings are written by code for that reason.
+
+## Run it
+
+The dataset is not included. Get it from the [challenge repository](https://github.com/interviewstreet/hackerrank-orchestrate-december26) and place its `dataset/` folder next to `code/`.
+
+```bash
+pip install -r code/requirements.txt
+claude auth login                     # Claude Code, signed in with a subscription
+python code/main.py                   # writes output.csv and code/evaluation/usage_report.md
+python code/evaluation/main.py        # writes code/evaluation/evaluation.md
+python -m unittest discover -s code/tests -p "test_*.py"
+```
+
+No API key is needed or read by default. To use a billed API instead, set `LLM_PROVIDER`, `LLM_MODEL` and that provider's key; there is no silent fallback.
+
+## How it was built
+
+Designed and directed by me; most of the implementation was written with Claude Code, and a separate Codex review pass found the silent writer failures. Nothing was kept without a test or an independent check forcing disagreements into the open.

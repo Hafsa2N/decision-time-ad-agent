@@ -24,6 +24,12 @@ from llm import Model, ModelUnavailable  # noqa: E402
 
 ASK_TEST = re.compile(r"propose|follow-up|\btest\b|experiment|A/B|what to test", re.I)
 ASK_CREATIVE = re.compile(r"opening|framing|creative brief|new creative|\bedit\b|what to keep|headline|which (?:visual|shot|line|detail)", re.I)
+ASK_TEST_PROPOSAL = re.compile(
+    r"\b(?:propose|design|recommend|suggest|run|conduct)\b.{0,60}\b(?:A/B\s+)?(?:test|experiment|comparison)\b|"
+    r"\b(?:test|experiment|comparison)\b.{0,60}\b(?:would show|would justify|should change|to test)\b|"
+    r"\b(?:what|which)\s+(?:A/B\s+)?test\b|\bhow would you test\b|"
+    r"\b(?:follow[- ]?up|next|clean)\s+(?:A/B\s+)?test\b|"
+    r"\btest the second variant later\b|\bclean comparison if needed\b|\bwhere could we repeat it\b", re.I)
 RULE_CUE = re.compile(r"shared (?:cap|limit)|combined (?:cap|limit)|indivisible|all-or-nothing|cannot be split|minimum of \w+ confirmed|approval requires", re.I)
 COLUMNS = ["case_id", "allocations_json", "unallocated_budget_usd", "decision_metrics_json",
            "creative_recommendations_json", "comparisons_json", "evidence_refs_json", "rationale"]
@@ -43,12 +49,67 @@ def guarded(fn, label, log):
     return call
 
 
+def write_group(agent, group, drafts, log, feedback=None, split=True):
+    """Write one batch. Every case gets an explicit status. A reply that cannot be read is retried once as two
+    smaller batches; a quota or provider stop is never retried."""
+    for state in group:
+        state["writer_response_status"] = "request_failed"
+    try:
+        plans, _ = agent.write(group, feedback)
+        drafts.update(plans)
+    except ModelUnavailable as e:
+        log.append(f"write: {type(e).__name__}: {str(e)[:200]}")
+    except (RuntimeError, KeyError, TypeError, AttributeError, ValueError) as e:
+        log.append(f"write: {type(e).__name__}: {str(e)[:200]}")
+        if split and len(group) > 1:
+            half = len(group) // 2
+            for part in (group[:half], group[half:]):
+                write_group(agent, part, drafts, log, feedback, split=False)
+
+
+def missing_deliverables(s, plan):
+    """What the client asked for that the writer's plan does not contain."""
+    want, plan = s.get("expected_deliverables", {}), plan or {}
+    gaps = []
+    if want.get("test_proposal") and not plan.get("proposed_tests"):
+        gaps.append("The client asked for a test proposal: give exactly one in proposed_tests.")
+    if want.get("creative_recommendation") and not plan.get("creative_recommendations"):
+        gaps.append("The client asked for creative advice: give exactly one creative_recommendation.")
+    return gaps
+
+
+def repair(agent, writers, drafts, log, batch):
+    """One more request for cases whose plan left out a requested deliverable. A new plan replaces the old one
+    only when it now contains everything that was asked for."""
+    todo = [s for s in writers if s.get("writer_response_status") != "request_failed" and missing_deliverables(s, drafts.get(s["packet"]["case_id"]))]
+    for group in chunks(todo, batch):
+        before = {s["packet"]["case_id"]: s.get("writer_response_status") for s in group}
+        feedback = {s["packet"]["case_id"]: missing_deliverables(s, drafts.get(s["packet"]["case_id"])) for s in group}
+        fresh = {}
+        write_group(agent, group, fresh, log, feedback, split=False)
+        for s in group:
+            cid = s["packet"]["case_id"]
+            if cid in fresh and not missing_deliverables(s, fresh[cid]):
+                drafts[cid] = fresh[cid]
+                s["trace"].append({"step": "writer_repair", "asked_for": feedback[cid], "result": "accepted"})
+            else:
+                s["writer_response_status"] = before[cid]
+                s["trace"].append({"step": "writer_repair", "asked_for": feedback[cid], "result": "still missing"})
+    return len(todo)
+
+
 def run(requests, store, model, workers=4, batch=8):
     agent, log = Agent(store, model, Studio(store, model)), []
     states = [agent.prepare(build_packet(store, q)) for q in requests]
     for s in states:
         q = s["packet"]["question"]
-        s["asks"] = {"creative_advice": bool(ASK_CREATIVE.search(q)), "test_proposal": bool(ASK_TEST.search(q))}
+        s["asks"] = {"creative_advice": bool(ASK_CREATIVE.search(q)), "test_proposal": bool(ASK_TEST.search(q) or ASK_TEST_PROPOSAL.search(q))}
+        # Keep legacy writer routing intact; use this narrower flag only to audit whether
+        # a proposal was actually requested, not merely mentioned (for example test mode).
+        s["expected_deliverables"] = {
+            "creative_recommendation": s["asks"]["creative_advice"],
+            "test_proposal": bool(ASK_TEST_PROPOSAL.search(q)),
+        }
     with ThreadPoolExecutor(workers) as pool:
         # Rule-like wording that no pattern parsed gets a second reading with verbatim quotes.
         unread = [s for s in states if RULE_CUE.search(s["packet"]["question"]) and not (set(s["d"]) - {"quotes"})]
@@ -85,7 +146,9 @@ def run(requests, store, model, workers=4, batch=8):
         list(pool.map(guarded(agent.investigate, "investigate", log), hard))
 
         drafts = {}
-        list(pool.map(guarded(lambda g: drafts.update(agent.write(g)[0]), "write", log), chunks(writers, batch)))
+
+        list(pool.map(lambda group: write_group(agent, group, drafts, log), chunks(writers, batch)))
+        print(f"writer cases sent back for a missing deliverable: {repair(agent, writers, drafts, log, batch)}")
     for s in states:
         plan = agent.assemble(s, drafts.get(s["packet"]["case_id"]), agent.facts(s))
         s["row"] = agent.output(s, plan)
