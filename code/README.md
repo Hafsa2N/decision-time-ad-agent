@@ -12,7 +12,7 @@ python code/evaluation/main.py        # writes evaluation/evaluation.md
 python -m unittest discover -s code/tests -p "test_*.py"
 ```
 
-Unpack this archive into a folder named `code/` and place the kickoff `dataset/` folder beside it. No API key is needed or read by default.
+Place the challenge `dataset/` folder beside `code/` (it is not included in this repository). No API key is needed or read by default.
 Settings: `LLM_MODEL` (vision, default `sonnet`), `LLM_TEXT_MODEL` (default `haiku`), `CLAUDE_BIN`, `LLM_EFFORT`.
 To use a billed API instead, set `LLM_PROVIDER` (anthropic, openai, gemini, openrouter, xai), `LLM_MODEL` and that provider's key variable. There is no silent fallback.
 
