@@ -1,0 +1,10 @@
+# Data and run artefacts stay local
+dataset/
+code/.cache/
+code/runs/
+code/traces/
+output.csv
+*.zip
+__pycache__/
+.venv/
+.env
