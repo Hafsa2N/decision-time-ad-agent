@@ -2,9 +2,17 @@
 
 An agent that decides which ads a marketing agency should fund, where, and how much, using only the evidence that was valid when the decision was made. Built for **HackerRank Orchestrate, December 2026: "Are the Campaigns Working?"**
 
+<p align="center">
+  <img src="docs/images/result.png" alt="Finished #271 of 4,448 with a final score of 74.0 out of 100" width="760">
+</p>
+<p align="center">
+  <img src="docs/images/bronze-medal.png" alt="HackerRank Orchestrate bronze medal" width="90"><br>
+  <sub>Bronze medalist, HackerRank Orchestrate</sub>
+</p>
+
 ## At a glance
 
-- **Result:** #271 of 4,448 participants (top 6%), final score 74.0 / 100.
+- **Result:** #271 of 4,448 participants (top 6%), final score 74.0 / 100, bronze medal.
 - **Idea:** a record is valid *for a claim, on a date*. Code rebuilds what was true at the decision date; the AI only does judgement.
 - **Safety:** the AI never sets an amount. Every number and ID it writes is checked against the evidence, and unsupported text is dropped.
 - **Checked by:** a separate evaluator that shares no code with the agent and recomputes every number. Its own tests corrupt the official answers to show it catches mistakes.
@@ -44,6 +52,20 @@ A record is not simply valid or invalid. **It is valid for a claim, on a date.**
 | State what each completed test may claim, and what would flip the plan | `claims.py` | no |
 | Investigate ambiguous cases with tools; write creative advice and test proposals | `agent.py` | Haiku |
 | Verify every ID and number in model text; drop what fails, piece by piece | `agent.py` | no |
+
+```mermaid
+flowchart LR
+    R[Client request<br/>budget, goal, limit] --> E[Evidence engine<br/>what was true at the decision date]
+    E --> A[Allocator<br/>every cap and rule]
+    C[AI vision check<br/>served creative] --> A
+    T[AI term reading<br/>every number cited] --> A
+    A --> L[Claim licence<br/>and flip points]
+    L --> W[AI advice<br/>tests and creative]
+    W --> V{Verifier<br/>IDs and numbers}
+    V -->|passes| O[output.csv]
+    V -->|fails| F[dropped and logged]
+    O --> X[Independent evaluator<br/>own SQL, recomputes all]
+```
 
 **Code owns facts, maths and money. The model owns judgement, and never sets an amount.**
 
@@ -101,6 +123,19 @@ python -m unittest discover -s code/tests -p "test_*.py"
 
 No API key is needed or read by default. To use a billed API instead, set `LLM_PROVIDER`, `LLM_MODEL` and that provider's key; there is no silent fallback.
 
-## How it was built
+## How I built it
 
-Designed and directed by me; most of the implementation was written with Claude Code, and a separate Codex review pass found the silent writer failures. Nothing was kept without a test or an independent check forcing disagreements into the open.
+This was built for an AI-orchestration challenge, so working with AI agents was the task itself: it was graded on the agent transcript, the code, the output and a live interview. I set the direction and made the calls; AI coding agents wrote most of the code under those rules.
+
+**My part**
+- Chose the approach: a deterministic evidence engine for facts and money, with the model limited to judgement, instead of letting an LLM decide budgets.
+- Set the rules the agents had to follow: never touch the dataset, never hardcode a case or use the sample answers, never fabricate usage or results, keep API spend at $0, and require an evaluator that shares no code with the agent.
+- Required proof instead of claims: corruption tests for the evaluator, a regression test for every bug found, and replays that reproduce the output byte for byte.
+- Ran a second agent (Codex) as an independent reviewer, which found the silent writer failures.
+- Defended the design in the live interview, then fixed the gap it exposed.
+
+**The AI's part**
+- Claude Code (Claude Opus) wrote most of the implementation and tests under those rules. Codex reviewed it and proposed the writer-status and bounded-audit fixes.
+- Inside the product, Claude Sonnet and Haiku check creatives, read terms and write advice. Every output is verified by code.
+
+Nothing was kept on trust: every change had to pass a test or an independent check.
