@@ -21,6 +21,7 @@ An agent that decides which ads a marketing agency should fund, where, and how m
 | `code/main.py` | Runs all 500 requests and writes `output.csv` |
 | `code/evaluation/` | The independent evaluator and its reports |
 | `code/tests/` | 66 offline tests, no AI calls needed |
+| `examples/` | Four real decisions where the obvious answer is wrong, with the agent's output |
 
 ## The problem
 
