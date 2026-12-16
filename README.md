@@ -122,20 +122,3 @@ python -m unittest discover -s code/tests -p "test_*.py"
 ```
 
 No API key is needed or read by default. To use a billed API instead, set `LLM_PROVIDER`, `LLM_MODEL` and that provider's key; there is no silent fallback.
-
-## How I built it
-
-This was built for an AI-orchestration challenge, so working with AI agents was the task itself: it was graded on the agent transcript, the code, the output and a live interview. I set the direction and made the calls; AI coding agents wrote most of the code under those rules.
-
-**My part**
-- Chose the approach: a deterministic evidence engine for facts and money, with the model limited to judgement, instead of letting an LLM decide budgets.
-- Set the rules the agents had to follow: never touch the dataset, never hardcode a case or use the sample answers, never fabricate usage or results, keep API spend at $0, and require an evaluator that shares no code with the agent.
-- Required proof instead of claims: corruption tests for the evaluator, a regression test for every bug found, and replays that reproduce the output byte for byte.
-- Ran a second agent (Codex) as an independent reviewer, which found the silent writer failures.
-- Defended the design in the live interview, then fixed the gap it exposed.
-
-**The AI's part**
-- Claude Code (Claude Opus) wrote most of the implementation and tests under those rules. Codex reviewed it and proposed the writer-status and bounded-audit fixes.
-- Inside the product, Claude Sonnet and Haiku check creatives, read terms and write advice. Every output is verified by code.
-
-Nothing was kept on trust: every change had to pass a test or an independent check.
