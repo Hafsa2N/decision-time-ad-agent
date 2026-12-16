@@ -2,6 +2,26 @@
 
 An agent that decides which ads a marketing agency should fund, where, and how much, using only the evidence that was valid when the decision was made. Built for **HackerRank Orchestrate, December 2026: "Are the Campaigns Working?"**
 
+## At a glance
+
+- **Result:** #271 of 4,448 participants (top 6%), final score 74.0 / 100.
+- **Idea:** a record is valid *for a claim, on a date*. Code rebuilds what was true at the decision date; the AI only does judgement.
+- **Safety:** the AI never sets an amount. Every number and ID it writes is checked against the evidence, and unsupported text is dropped.
+- **Checked by:** a separate evaluator that shares no code with the agent and recomputes every number. Its own tests corrupt the official answers to show it catches mistakes.
+- **Cost:** $0 billed. It runs on a Claude subscription with paid usage off, and a replay reproduces the output byte for byte.
+- **After the interview:** fixed the gap the interviewer found (where extracted numbers come from), and the improvements it exposed. Details below.
+
+| Folder / file | What it does |
+| --- | --- |
+| `code/evidence.py` | Rebuilds the evidence that was valid at each request's decision date |
+| `code/allocate.py` | Reads the request's hard rules and splits the budget under every cap |
+| `code/claims.py` | Decides what a completed A/B test may claim, and what would change the plan |
+| `code/creative.py` | Shows the AI the exact video window viewers saw, to check creative rules |
+| `code/agent.py` | Runs the AI steps and verifies everything they return |
+| `code/main.py` | Runs all 500 requests and writes `output.csv` |
+| `code/evaluation/` | The independent evaluator and its reports |
+| `code/tests/` | 66 offline tests, no AI calls needed |
+
 ## The problem
 
 500 client requests across 30 campaigns. Each gives a budget, a result to improve (cheapest fulfilled orders, most confirmed outcomes, or highest net value) and a limit on a second metric to protect, such as returns at or below 8%. The agent must pick ads and markets, split the budget, recommend creative edits or A/B tests when asked, leave money unspent when the evidence does not support spending it, and say what would change the plan. The evidence sits in SQLite tables (ads, deliveries, outcome reports, secondary reports, ad limits, A/B tests, video segments), campaign briefs, and image and video files.
