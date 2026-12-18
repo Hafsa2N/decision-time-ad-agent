@@ -16,7 +16,6 @@ An agent that decides which ads a marketing agency should fund, where, and how m
 - **Idea:** a record is valid *for a claim, on a date*. Code rebuilds what was true at the decision date; the AI only does judgement.
 - **Safety:** the AI never sets an amount. Every number and ID it writes is checked against the evidence, and unsupported text is dropped.
 - **Checked by:** a separate evaluator that shares no code with the agent and recomputes every number. Its own tests corrupt the official answers to show it catches mistakes.
-- **Cost:** $0 billed. It runs on a Claude subscription with paid usage off, and a replay reproduces the output byte for byte.
 - **After the interview:** fixed the gap the interviewer found (where extracted numbers come from), and the improvements it exposed. Details below.
 
 | Folder / file | What it does |
