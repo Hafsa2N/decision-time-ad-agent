@@ -11,7 +11,6 @@ An agent that decides which ads a marketing agency should fund, where, and how m
 </p>
 
 ## At a glance
-
 - **Result:** #271 of 4,448 participants (top 7%), final score 74.0 / 100, bronze medal.
 - **Idea:** a record is valid *for a claim, on a date*. Code rebuilds what was true at the decision date; the AI only does judgement.
 - **Safety:** the AI never sets an amount. Every number and ID it writes is checked against the evidence, and unsupported text is dropped.
